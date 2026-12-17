@@ -464,6 +464,10 @@ export default function DatabaseManagementClient() {
             Choose claims snapshot
           </button>
 
+          <p className="mt-2 text-sm text-muted">
+            Supported format: .xlsx | Maximum upload size: 4.0 to 4.4 MB
+          </p>
+
           <p className="mt-3 text-muted">
             {fileName ? fileName : 'No file selected'}
           </p>
