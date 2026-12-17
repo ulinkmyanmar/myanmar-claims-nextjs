@@ -2,9 +2,11 @@ import { NextResponse } from 'next/server'
 import { getSupabaseServerClient } from '@/lib/supabase-server'
 
 const SCHEMA = 'MyanmarClaimSystem'
+
+const MEMBERS_TABLE = 'mcs_members'
+const CLAIMS_TABLE = 'mcs_claims'
+
 const MAX_MEMBERS = 200
-const MEMBER_PAGE_SIZE = 500
-const MAX_MEMBER_SCAN = 10000
 const CLAIM_PAGE_SIZE = 500
 
 type Member = {
@@ -58,8 +60,16 @@ function matchesName(storedName: string, searchedName: string): boolean {
 
 export async function GET(request: Request) {
   try {
-    const supabase = await getSupabaseServerClient()
-    if (!supabase) return NextResponse.json({ error: 'Supabase is not configured.' }, { status: 500 })
+    const supabaseClient = await getSupabaseServerClient()
+
+    if (!supabaseClient) {
+      return NextResponse.json(
+        { error: 'Supabase is not configured.' },
+        { status: 500 }
+      )
+    }
+
+    const supabase = supabaseClient
     const { data: { user }, error: authError } = await supabase.auth.getUser()
     if (authError || !user) return NextResponse.json({ error: 'Not authenticated.' }, { status: 401 })
 
@@ -82,42 +92,96 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: 'Invalid gender.' }, { status: 400 })
     }
 
-    // Find members using the permanent registry. Matching names is only
-    // used to FIND members, never to combine their identities.
+    // Search the real member registry directly in Supabase.
+    // Matching names is only used to FIND members, never merge identities.
     const memberMap = new Map<number, Member>()
-    let scanned = 0
-    for (let offset = 0; ; offset += MEMBER_PAGE_SIZE) {
-      let query = supabase.schema(SCHEMA).from('mcs_members')
-        .select('id,client_name,date_of_birth,gender')
-        .order('id').range(offset, offset + MEMBER_PAGE_SIZE - 1)
-      if (dob) query = query.eq('date_of_birth', dob)
-      if (gender) query = query.eq('gender', gender)
 
-      const { data, error } = await query
-      if (error) throw new Error(error.message)
-      const page = (data ?? []) as Member[]
-      scanned += page.length
-      if (scanned > MAX_MEMBER_SCAN) {
-        return NextResponse.json({ error: 'Member database is too large for this search mode. Contact the administrator to enable indexed name search.' }, { status: 400 })
+    const db = supabase
+
+    async function searchMembers(searchName: string) {
+      const found = new Map<number, Member>()
+
+      const applyFilters = (query: any) => {
+        if (dob) query = query.eq('date_of_birth', dob)
+        if (gender) query = query.eq('gender', gender)
+        return query
       }
 
-      for (const member of page) {
-        if (name && !matchesName(member.client_name, name)) continue
-        // Legacy ?q= matches member names OR claim numbers.
-        if (keyword && !matchesName(member.client_name, keyword)) continue
-        memberMap.set(Number(member.id), member)
-        if (memberMap.size > MAX_MEMBERS) {
-          return NextResponse.json({ error: 'Too many matching members. Narrow your search using Name or Date of Birth.' }, { status: 400 })
+      const addResults = (rows: Member[]) => {
+        for (const member of rows) {
+          if (!searchName || matchesName(member.client_name, searchName)) {
+            found.set(Number(member.id), member)
+          }
         }
       }
-      if (page.length < MEMBER_PAGE_SIZE) break
+
+      const normalized = searchName.trim()
+      const searchTokens = tokens(normalized)
+
+      if (!normalized) {
+        const { data, error } = await applyFilters(
+          db.schema(SCHEMA)
+            .from(MEMBERS_TABLE)
+            .select('id,client_name,date_of_birth,gender')
+            .order('id')
+            .limit(MAX_MEMBERS + 1)
+        )
+
+        if (error) throw new Error(error.message)
+        addResults((data ?? []) as Member[])
+      } else {
+        // Method 1: Normal names and partial words in any order.
+        let normalQuery: any = db.schema(SCHEMA)
+          .from(MEMBERS_TABLE)
+          .select('id,client_name,date_of_birth,gender')
+
+        for (const word of searchTokens) {
+          normalQuery = normalQuery.ilike('normalized_name', `%${word}%`)
+        }
+
+        const { data: normalData, error: normalError } =
+          await applyFilters(normalQuery).limit(MAX_MEMBERS + 1)
+
+        if (normalError) throw new Error(normalError.message)
+        addResults((normalData ?? []) as Member[])
+
+        // Method 2: Search names without spaces.
+        const compactName = withoutSpaces(normalized)
+
+        const { data: compactData, error: compactError } =
+          await applyFilters(
+            db.schema(SCHEMA)
+              .from(MEMBERS_TABLE)
+              .select('id,client_name,date_of_birth,gender')
+              .ilike('name_without_spaces', `%${compactName}%`)
+          ).limit(MAX_MEMBERS + 1)
+
+        if (compactError) throw new Error(compactError.message)
+        addResults((compactData ?? []) as Member[])
+      }
+
+      if (found.size > MAX_MEMBERS) {
+        throw new Error('Too many matching members. Narrow your search.')
+      }
+
+      return found
     }
+
+    // Search names without scanning the full member database.
+    const initialMembers = await searchMembers(name || keyword)
+
+    for (const member of initialMembers.values()) {
+      if (name && !matchesName(member.client_name, name)) continue
+      if (keyword && !matchesName(member.client_name, keyword)) continue
+      memberMap.set(Number(member.id), member)
+    }
+
 
     if (keyword) {
       const safeKeyword = keyword.replace(/[%_,]/g, '')
       if (safeKeyword) {
-        const { data: claimMatches, error: matchError } = await supabase.schema(SCHEMA)
-          .from('mcs_claims').select('member_id')
+        const { data: claimMatches, error: matchError } = await db.schema(SCHEMA)
+          .from(CLAIMS_TABLE).select('member_id')
           .ilike('claim_no', `%${safeKeyword}%`).limit(MAX_MEMBERS + 1)
         if (matchError) throw new Error(matchError.message)
         if ((claimMatches?.length ?? 0) > MAX_MEMBERS) {
@@ -126,7 +190,7 @@ export async function GET(request: Request) {
         const ids = [...new Set((claimMatches ?? []).map(c => Number(c.member_id)).filter(Boolean))]
           .filter(id => !memberMap.has(id))
         if (ids.length) {
-          let query = supabase.schema(SCHEMA).from('mcs_members')
+          let query = db.schema(SCHEMA).from(MEMBERS_TABLE)
             .select('id,client_name,date_of_birth,gender').in('id', ids)
           if (dob) query = query.eq('date_of_birth', dob)
           if (gender) query = query.eq('gender', gender)
@@ -148,8 +212,8 @@ export async function GET(request: Request) {
 
     const claims: Record<string, unknown>[] = []
     for (let offset = 0; ; offset += CLAIM_PAGE_SIZE) {
-      const { data, error } = await supabase.schema(SCHEMA).from('mcs_claims')
-        .select('id,member_id,claim_no,client_name,claim_status,claim_type,incident_date,incident_country,description')
+      const { data, error } = await db.schema(SCHEMA).from(CLAIMS_TABLE)
+        .select('id,member_id,claim_no,client_name,claim_status,claim_type,incident_date,discharge_date,description')
         .in('member_id', ids).order('id').range(offset, offset + CLAIM_PAGE_SIZE - 1)
       if (error) throw new Error(error.message)
       const page = data ?? []

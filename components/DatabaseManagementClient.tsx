@@ -6,15 +6,16 @@ import {
   CheckCircle2,
 } from 'lucide-react'
 
-import {
-  COVERAGE_DATE,
-  CURRENT_VERSION,
-} from '@/lib/constants'
 
 export default function DatabaseManagementClient() {
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const [fileName, setFileName] = useState('')
+  const [databaseStats, setDatabaseStats] = useState({
+    totalMembers: 0,
+    totalClaims: 0,
+  })
+
   const [version, setVersion] = useState('')
   const [coverageDate, setCoverageDate] = useState('')
 
@@ -35,16 +36,7 @@ export default function DatabaseManagementClient() {
     updatedOn: string
   }
 
-  const [syncHistory, setSyncHistory] = useState<SyncHistoryItem[]>([
-    {
-      version: CURRENT_VERSION,
-      coverageDate: COVERAGE_DATE,
-      status: "Active",
-      method: "Initial snapshot",
-      updatedBy: "Admin Myanmar",
-      updatedOn: "Initial snapshot",
-    },
-  ])
+  const [syncHistory, setSyncHistory] = useState<SyncHistoryItem[]>([])
 
   // 1. 组件挂载时自动从数据库拉取持久化的历史记录
   useEffect(() => {
@@ -75,6 +67,29 @@ export default function DatabaseManagementClient() {
     }
 
     fetchHistory()
+
+    async function fetchDatabaseStats() {
+      try {
+        const response = await fetch('/api/dashboard/stats', {
+          cache: 'no-store',
+        })
+
+        if (!response.ok) {
+          throw new Error('Failed to load database statistics')
+        }
+
+        const data = await response.json()
+
+        setDatabaseStats({
+          totalMembers: data.totalMembers ?? 0,
+          totalClaims: data.totalClaims ?? 0,
+        })
+      } catch (error) {
+        console.error('Database statistics error:', error)
+      }
+    }
+
+    fetchDatabaseStats()
   }, [])
 
   function chooseFile() {
@@ -128,6 +143,8 @@ export default function DatabaseManagementClient() {
     }
 
     try {
+      setValidated(false)
+      setPreview(false)
       setMessage('Parsing and validating Excel file...')
       const file = fileInputRef.current.files[0]
       const formData = new FormData()
@@ -177,24 +194,80 @@ export default function DatabaseManagementClient() {
   }
 
   // 3. 确认同步并提交到系统存储/数据库
+  const [confirming, setConfirming] = useState(false)
+  const submitting = useRef(false)
+
+  function confirmationBlock(): string {
+    if (confirming)
+      return 'Synchronization in progress.'
+
+    if (process.env.NEXT_PUBLIC_ENABLE_CLAIMS_SYNC !== 'true')
+      return 'Confirmation is disabled in this environment.'
+
+    if (!validated || !preview || !syncResult ||
+      !version.trim() || !coverageDate)
+      return 'Validate and preview the uploaded snapshot first.'
+
+    if (syncResult.duplicates > 0)
+      return 'Resolve duplicate claims in Excel and validate again.'
+
+    const changes =
+      syncResult.newRecords + syncResult.updatedRecords
+
+    if (changes === 0)
+      return 'Nothing to synchronize. No new or changed claims.'
+
+    const groups = syncResult.memberGroups
+    const rows = syncResult.parsedRecords
+
+    if (
+      !Array.isArray(groups) ||
+      !groups.length ||
+      !Array.isArray(rows) ||
+      rows.length !== changes ||
+      rows.some(row =>
+        !['NEW_RECORD', 'EXISTING_UPDATE'].includes(row._status)
+      )
+    ) {
+      return 'Incomplete comparison. Validate the file again.'
+    }
+
+    if (
+      syncResult.memberConflicts > 0 ||
+      groups.some(g => g.conflict)
+    ) {
+      return 'Resolve member conflicts before confirming.'
+    }
+
+    for (const group of groups) {
+      const choice = memberChoices[group.groupKey]
+
+      if (choice?.action === 'EXISTING') {
+        if (
+          !/^[1-9]\d*$/.test(choice.memberId || '') ||
+          (group.existingMemberId &&
+            String(group.existingMemberId) !== choice.memberId)
+        ) {
+          return 'Enter a valid permanent Member ID for each existing member.'
+        }
+      } else if (
+        choice?.action !== 'CREATE_NEW' ||
+        group.existingMemberId
+      ) {
+        return 'Choose an action for every unlinked member before confirming.'
+      }
+    }
+
+    return ''
+  }
+
+  const blockedReason = confirmationBlock()
+
   async function confirmSync() {
-    if (!validated || !syncResult) {
-      setMessage('Please validate and preview the snapshot before activating it.')
-      return
-    }
+    if (blockedReason || submitting.current) return
 
-    if (!version.trim() || !coverageDate) {
-      setMessage('Snapshot version and coverage date are required.')
-      return
-    }
-
-    if ((syncResult.memberGroups || []).some((g: any) =>
-      g.conflict || !memberChoices[g.groupKey] ||
-      (memberChoices[g.groupKey].action === 'EXISTING' && !/^[1-9]\d*$/.test(memberChoices[g.groupKey].memberId || ''))
-    )) {
-      setMessage('Resolve every member group and any conflicts before confirming.')
-      return
-    }
+    submitting.current = true
+    setConfirming(true)
 
     try {
       setMessage('Synchronizing data to live database...')
@@ -205,9 +278,16 @@ export default function DatabaseManagementClient() {
         claimNo: String(row.claimNo ?? ''),
         groupKey: String(row.groupKey ?? ''),
         clientName: String(row.clientName ?? ''),
+        historicalMemberId: String(row.historicalMemberId ?? ''),
+        memberNormalizedName: String(row.memberNormalizedName ?? ''),
+        memberNameVariations: String(row.memberNameVariations ?? ''),
+        memberHonorificAdjustedName: String(row.memberHonorificAdjustedName ?? ''),
+        memberNameWithoutSpaces: String(row.memberNameWithoutSpaces ?? ''),
+        memberTokenSortedName: String(row.memberTokenSortedName ?? ''),
         dateOfBirth: row.dateOfBirth ?? null,
         gender: String(row.gender ?? ''),
         incidentDate: row.incidentDate ?? null,
+        dischargeDate: row.dischargeDate ?? null,
         description: String(row.description ?? ''),
         _status: row._status,
         _existingValues: row._existingValues,
@@ -291,6 +371,9 @@ export default function DatabaseManagementClient() {
     } catch (err: any) {
       console.error(err)
       setMessage(err.message || 'Failed to sync database.')
+    } finally {
+      submitting.current = false
+      setConfirming(false)
     }
   }
 
@@ -325,10 +408,25 @@ export default function DatabaseManagementClient() {
         </div>
 
         <div className="mt-6 grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-          <InfoCard label="Database version" value={CURRENT_VERSION} />
-          <InfoCard label="Claims covered through" value={COVERAGE_DATE} />
-          <InfoCard label="Source" value="Slim/indexed snapshot import" />
-          <InfoCard label="Records in prototype" value="3 members / 5 claims" />
+          <InfoCard
+            label="Database version"
+            value={syncHistory.find(item => item.status === 'Active')?.version ?? 'Loading...'}
+          />
+
+          <InfoCard
+            label="Claims covered through"
+            value={syncHistory.find(item => item.status === 'Active')?.coverageDate ?? 'Loading...'}
+          />
+
+          <InfoCard
+            label="Source"
+            value="Slim/indexed snapshot import"
+          />
+
+          <InfoCard
+            label="Records in database"
+            value={`${databaseStats.totalMembers.toLocaleString()} members / ${databaseStats.totalClaims.toLocaleString()} claims`}
+          />
         </div>
       </div>
 
@@ -452,33 +550,45 @@ export default function DatabaseManagementClient() {
           <button
             type="button"
             className="btn disabled:cursor-not-allowed disabled:opacity-40"
-            disabled={
-              process.env.NEXT_PUBLIC_ENABLE_CLAIMS_SYNC !== 'true' ||
-              !validated ||
-              (syncResult?.duplicates ?? 0) > 0 ||
-              ((syncResult?.newRecords ?? 0) + (syncResult?.updatedRecords ?? 0) === 0)
-            }
+            disabled={Boolean(blockedReason)}
             onClick={confirmSync}
           >
             Confirm sync & activate
           </button>
         </div>
         {preview && (
-          <p className="mt-3 text-right text-sm text-amber-800" role="status">
-            {process.env.NEXT_PUBLIC_ENABLE_CLAIMS_SYNC !== 'true'
-              ? 'Confirmation is disabled by the frontend safety switch. Set NEXT_PUBLIC_ENABLE_CLAIMS_SYNC=true in .env.local for local testing, then restart Next.js.'
-              : (syncResult?.duplicates ?? 0) > 0
-                ? `Confirmation blocked: ${syncResult.duplicates} duplicate uploaded claims. Filter the comparison table by Duplicate and resolve these rows in Excel, then upload and validate again.`
-                : ((syncResult?.newRecords ?? 0) + (syncResult?.updatedRecords ?? 0) === 0)
-                  ? 'Nothing to synchronize: no new or changed claims.'
-                  : !validated
-                    ? 'Validate and preview the uploaded snapshot first.'
-                    : 'Ready for confirmation. Review the preview before proceeding.'}
+          <p
+            className="mt-3 text-right text-sm text-amber-800"
+            role="status"
+          >
+            {blockedReason ||
+              'Ready for confirmation. Review the preview before proceeding.'}
           </p>
         )}
       </div>
 
       {/* Synchronization preview */}
+      {preview && (syncResult?.missingClaimsCount ?? 0) > 0 && (
+        <div
+          className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-900"
+          role="alert"
+        >
+          <p className="font-semibold">
+            Warning: {syncResult.missingClaimsCount} existing claim(s)
+            are missing from the uploaded Excel.
+          </p>
+
+          <p className="mt-2 text-sm">
+            Missing claim numbers:{" "}
+            {(syncResult.missingClaimExamples ?? []).join(", ")}
+          </p>
+
+          <p className="mt-2 text-sm">
+            These claims will not be deleted automatically.
+            Please verify whether their absence is intentional.
+          </p>
+        </div>
+      )}
       {preview && (
         <div className="card">
           <div className="flex items-center justify-between">
@@ -678,6 +788,7 @@ export default function DatabaseManagementClient() {
                   ['date_of_birth', 'Date of Birth', 'dateOfBirth'],
                   ['gender', 'Gender', 'gender'],
                   ['incident_date', 'Incident Date', 'incidentDate'],
+                  ['discharge_date', 'Discharge Date', 'dischargeDate'],
                   ['description', 'Description / Diagnosis', 'description'],
                 ] as const).map(([field, label, key]) => {
                   const changed = Array.isArray(selectedClaim._changedFields) && selectedClaim._changedFields.includes(field)
@@ -752,7 +863,7 @@ function InfoCard({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-2xl border border-line bg-stone-50 p-5">
       <p className="text-sm uppercase text-muted">{label}</p>
-      <p className="mt-2 font-bold">{value}</p>
+      <p className="mt-2 break-all font-bold">{value}</p>
     </div>
   )
 }

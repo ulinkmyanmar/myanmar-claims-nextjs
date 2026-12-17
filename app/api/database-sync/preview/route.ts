@@ -8,6 +8,7 @@ type ClaimFields = {
   dateOfBirth: string | null;
   gender: string;
   incidentDate: string | null;
+  dischargeDate: string | null;
   description: string;
 };
 
@@ -16,6 +17,11 @@ type ClaimStatus = "NEW_RECORD" | "EXISTING_UPDATE" | "UNCHANGED" | "DUPLICATE";
 type PreviewRecord = ClaimFields & {
   groupKey: string;
   historicalMemberId: string;
+  memberNormalizedName: string;
+  memberNameVariations: string;
+  memberHonorificAdjustedName: string;
+  memberNameWithoutSpaces: string;
+  memberTokenSortedName: string;
   existingMemberId: string | null;
   _memberConflict: string | null;
   _status: ClaimStatus;
@@ -52,9 +58,19 @@ function textValue(value: unknown): string {
   return String(value ?? "").trim().replace(/\s+/g, " ");
 }
 
-function parseHistory(value: unknown): { claimNo: string; incidentDate: string | null; description: string }[] {
+function parseHistory(value: unknown): {
+  claimNo: string;
+  incidentDate: string | null;
+  dischargeDate: string | null;
+  description: string;
+}[] {
   if (!value) return [];
-  const result: { claimNo: string; incidentDate: string | null; description: string }[] = [];
+  const result: {
+    claimNo: string;
+    incidentDate: string | null;
+    dischargeDate: string | null;
+    description: string;
+  }[] = [];
   for (const line of String(value).split(/\r?\n/)) {
     const parts = line.trim().replace(/^\d+\.\s*/, "").split("|");
     const fields: Record<string, string> = {};
@@ -66,6 +82,7 @@ function parseHistory(value: unknown): { claimNo: string; incidentDate: string |
     if (claimNo) result.push({
       claimNo,
       incidentDate: dateValue(fields["incurred date"]),
+      dischargeDate: dateValue(fields["discharge date"]),
       description: textValue(fields["diagnosis"]),
     });
   }
@@ -78,6 +95,7 @@ function changedFields(uploaded: ClaimFields, existing: Record<string, unknown>)
     ["date_of_birth", "date", uploaded.dateOfBirth, existing.date_of_birth],
     ["gender", "text", uploaded.gender, existing.gender],
     ["incident_date", "date", uploaded.incidentDate, existing.incident_date],
+    ["discharge_date", "date", uploaded.dischargeDate, existing.discharge_date],
     ["description", "text", uploaded.description, existing.description],
   ];
   return checks.filter(([, type, incoming, old]) =>
@@ -111,25 +129,80 @@ export async function POST(request: Request) {
     }
 
     // Read the full existing claims set in pages; Supabase often caps a single response.
+
     const existing = new Map<string, Record<string, unknown>>();
     const duplicateDbClaims = new Set<string>();
-    const pageSize = 500;
-    for (let start = 0; ; start += pageSize) {
-      const { data, error } = await supabase
-        .schema("MyanmarClaimSystem")
-        .from("mcs_claims")
-        .select("claim_no,client_name,date_of_birth,gender,incident_date,description,member_id")
-        .order("id", { ascending: true })
-        .range(start, start + pageSize - 1);
-      if (error) throw new Error(`Could not read existing claims: ${error.message}`);
-      const page = data ?? [];
-      for (const row of page) {
-        const claimNo = textValue(row.claim_no);
-        if (!claimNo) continue;
-        if (existing.has(claimNo)) duplicateDbClaims.add(claimNo);
-        else existing.set(claimNo, row);
+
+    // Retrieve up to 1,000 claims per request.
+    // Process five pages concurrently instead of one at a time.
+    const pageSize = 1000;
+    const concurrentPages = 5;
+
+    let start = 0;
+    let hasMore = true;
+
+    while (hasMore) {
+      const offsets = Array.from(
+        { length: concurrentPages },
+        (_, index) => start + index * pageSize
+      );
+
+      const results = await Promise.all(
+        offsets.map(async (offset) => {
+          const { data, error } = await supabase
+            .schema("MyanmarClaimSystem")
+            .from("mcs_claims")
+            .select(`
+          claim_no,
+          client_name,
+          incident_date,
+          discharge_date,
+          description,
+          member_id,
+          member:mcs_members!mcs_claims_production_member_id_fkey (
+            date_of_birth,
+            gender
+          )
+        `)
+            .order("id", { ascending: true })
+            .range(offset, offset + pageSize - 1);
+
+          if (error) {
+            throw new Error(
+              `Could not read existing claims: ${error.message}`
+            );
+          }
+
+          return data ?? [];
+        })
+      );
+
+      for (const page of results) {
+        for (const row of page) {
+          const claimNo = textValue(row.claim_no);
+
+          if (!claimNo) continue;
+
+          if (existing.has(claimNo)) {
+            duplicateDbClaims.add(claimNo);
+          } else {
+            const linkedMember = Array.isArray(row.member)
+              ? row.member[0]
+              : row.member;
+
+            existing.set(claimNo, {
+              ...row,
+              date_of_birth: linkedMember?.date_of_birth ?? null,
+              gender: linkedMember?.gender ?? null,
+            });
+          }
+        }
       }
-      if (page.length < pageSize) break;
+
+      // Stop when a batch contains a page shorter than pageSize.
+      hasMore = results.every(page => page.length === pageSize);
+
+      start += pageSize * concurrentPages;
     }
 
     const parsedRecords: PreviewRecord[] = [];
@@ -137,6 +210,11 @@ export async function POST(request: Request) {
       const base = {
         groupKey: `excel-row-${index + 1}`,
         historicalMemberId: textValue(member["Historical Member ID"]),
+        memberNormalizedName: textValue(member["Normalized Name"]),
+        memberNameVariations: textValue(member["Name Variations"]),
+        memberHonorificAdjustedName: textValue(member["Honorific-Adjusted Name"]),
+        memberNameWithoutSpaces: textValue(member["Name Without Spaces"]),
+        memberTokenSortedName: textValue(member["Token-Sorted Name"]),
         existingMemberId: null,
         _memberConflict: null,
         clientName: textValue(member["Preferred Full Name"] || member["Normalized Name"]),
@@ -148,6 +226,15 @@ export async function POST(request: Request) {
       }
     }
     if (!parsedRecords.length) return NextResponse.json({ error: "No claim records were found in All Claim History." }, { status: 400 });
+
+
+    const uploadedClaimNumbers = new Set(
+      parsedRecords.map(r => r.claimNo)
+    );
+
+    const missingClaims = [...existing.keys()].filter(
+      claimNo => !uploadedClaimNumbers.has(claimNo)
+    );
 
     const uploadedCounts = new Map<string, number>();
     for (const row of parsedRecords) uploadedCounts.set(row.claimNo, (uploadedCounts.get(row.claimNo) ?? 0) + 1);
@@ -162,6 +249,7 @@ export async function POST(request: Request) {
             date_of_birth: dateValue(old.date_of_birth),
             gender: old.gender ?? null,
             incident_date: dateValue(old.incident_date),
+            discharge_date: dateValue(old.discharge_date),
             description: old.description ?? null,
             member_id: old.member_id ?? null,
           };
@@ -183,14 +271,31 @@ export async function POST(request: Request) {
       }
       groupMembers.set(row.groupKey, set);
     }
+    const groupClaimCounts = new Map<string, number>();
+    const groupConflicts = new Set<string>();
+    const claimsByGroup = new Map<string, PreviewRecord[]>();
+
+    for (const row of parsedRecords) {
+      const groupClaims = claimsByGroup.get(row.groupKey) ?? [];
+      groupClaims.push(row);
+      claimsByGroup.set(row.groupKey, groupClaims);
+      groupClaimCounts.set(
+        row.groupKey,
+        (groupClaimCounts.get(row.groupKey) ?? 0) + 1
+      );
+
+      if (row._memberConflict) {
+        groupConflicts.add(row.groupKey);
+      }
+    }
     const memberGroups = memberRows.map((member, index) => {
       const groupKey = `excel-row-${index + 1}`;
       const linkedIds = [...(groupMembers.get(groupKey) ?? [])];
       const conflict = linkedIds.length > 1
         ? `This Excel group contains claims belonging to different Member IDs: ${linkedIds.join(", ")}`
-        : parsedRecords.some(r => r.groupKey === groupKey && r._memberConflict)
+        : groupConflicts.has(groupKey)
           ? "An existing claim has no permanent Member ID." : null;
-      for (const row of parsedRecords.filter(r => r.groupKey === groupKey)) {
+      for (const row of claimsByGroup.get(groupKey) ?? []) {
         row.existingMemberId = linkedIds.length === 1 ? linkedIds[0] : null;
         row._memberConflict = conflict;
       }
@@ -202,14 +307,50 @@ export async function POST(request: Request) {
         gender: textValue(member["Gender"]),
         existingMemberId: linkedIds.length === 1 ? linkedIds[0] : null,
         conflict,
-        claimCount: parsedRecords.filter(r => r.groupKey === groupKey).length,
+        claimCount: groupClaimCounts.get(groupKey) ?? 0,
       };
     }).filter(g => g.claimCount > 0);
 
+    const actionableRecords = parsedRecords.filter(
+      r => r._status !== "UNCHANGED"
+    );
+
+    const actionableKeys = new Set(
+      actionableRecords.map(r => r.groupKey)
+    );
+
+    const actionableGroups = memberGroups.filter(
+      g => actionableKeys.has(g.groupKey)
+    );
+
+    const changedTotal = actionableRecords.filter(
+      r => r._status !== "DUPLICATE"
+    ).length;
+
+    if (changedTotal > 10000) {
+      return NextResponse.json({
+        error: `This snapshot contains ${changedTotal} changed claims. Maximum supported: 10,000. No data was modified.`,
+      }, { status: 413 });
+    }
+
+    const changedGroupKeys = new Set(
+      parsedRecords
+        .filter(row => row._status !== "UNCHANGED")
+        .map(row => row.groupKey)
+    );
+
+    const changedMemberGroups = memberGroups.filter(
+      group => changedGroupKeys.has(group.groupKey)
+    );
+
     return NextResponse.json({
-      memberGroups,
-      memberConflicts: memberGroups.filter(g => g.conflict).length,
-      unresolvedMembers: memberGroups.filter(g => !g.conflict && !g.existingMemberId).length,
+      missingClaimsCount: missingClaims.length,
+      missingClaimExamples: missingClaims.slice(0, 10),
+      memberGroups: changedMemberGroups,
+      memberConflicts: changedMemberGroups.filter(g => g.conflict).length,
+      unresolvedMembers: changedMemberGroups.filter(
+        g => !g.conflict && !g.existingMemberId
+      ).length,
       success: true,
       totalRows: parsedRecords.length,
       existingRecords: existing.size,
@@ -217,7 +358,7 @@ export async function POST(request: Request) {
       updatedRecords: parsedRecords.filter((r) => r._status === "EXISTING_UPDATE").length,
       unchangedRecords: parsedRecords.filter((r) => r._status === "UNCHANGED").length,
       duplicates: parsedRecords.filter((r) => r._status === "DUPLICATE").length,
-      parsedRecords,
+      parsedRecords: actionableRecords,
     });
   } catch (error) {
     console.error("Synchronization preview failed", error);

@@ -1,63 +1,65 @@
 import { NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
+import { getCurrentUserProfile, getSupabaseServerClient } from "@/lib/supabase-server";
+
+const SCHEMA = "MyanmarClaimSystem";
+const MEMBERS_TABLE = "mcs_members";
+const CLAIMS_TABLE = "mcs_claims";
 
 export async function GET() {
   try {
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
-    const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
-    const supabase = createClient(supabaseUrl, supabaseKey);
+    const profile = await getCurrentUserProfile();
 
-    // 1. 查询理赔记录总数 (Claims Count)
-    const { count: totalClaims } = await supabase
-      .schema("MyanmarClaimSystem")
-      .from("mcs_claims")
-      .select("*", { count: "exact", head: true });
+    if (!profile) {
+      return NextResponse.json(
+        { error: "Not authenticated." },
+        { status: 401 }
+      );
+    }
 
-    // 2. 查询去重后的成员总数 (Members Count)
-    const { data: memberData } = await supabase
-      .schema("MyanmarClaimSystem")
-      .from("mcs_claims")
-      .select("client_name");
+    const supabase = await getSupabaseServerClient();
 
-    const uniqueMembers = new Set(
-      (memberData || []).map((row) => row.client_name).filter(Boolean)
-    ).size;
+    if (!supabase) {
+      return NextResponse.json(
+        { error: "Supabase is not configured." },
+        { status: 500 }
+      );
+    }
 
-    // 3. 查询最新的数据库同步历史（获取文件名与最新时间）
-    const { data: latestSync } = await supabase
-      .schema("MyanmarClaimSystem")
-      .from("mcs_database_sync_history")
-      .select("*")
-      .order("createddatetime", { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    // Count real members using permanent Member IDs.
+    const { count: totalMembers, error: membersError } = await supabase
+      .schema(SCHEMA)
+      .from(MEMBERS_TABLE)
+      .select("id", { count: "exact", head: true });
 
+    if (membersError) {
+      throw new Error(membersError.message);
+    }
+
+    // Count real claims.
+    const { count: totalClaims, error: claimsError } = await supabase
+      .schema(SCHEMA)
+      .from(CLAIMS_TABLE)
+      .select("id", { count: "exact", head: true });
+
+    if (claimsError) {
+      throw new Error(claimsError.message);
+    }
+
+    // Initial production dataset.
+    // We will connect this to real sync history later.
     return NextResponse.json({
-      // 字段 1：最新更新的文件名称与更新日期时间
-      fileName: latestSync?.version || "Slim_Claims_Matching_Reference.xlsx",
-      updatedAt: latestSync?.createddatetime
-        ? new Date(latestSync.createddatetime).toLocaleString("en-GB", {
-            day: "2-digit",
-            month: "short",
-            year: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-          })
-        : "-",
-      // 字段 2：成员数 (Members of account)
-      totalMembers: uniqueMembers > 0 ? uniqueMembers : 33,
-      // 字段 3：理赔记录数 (Number of claims)
-      totalClaims: totalClaims && totalClaims > 0 ? totalClaims : 123,
+      fileName: "Slim_Claims_Matching_Reference_2022_2026_June.xlsx",
+      updatedAt: "-",
+      totalMembers: totalMembers ?? 0,
+      totalClaims: totalClaims ?? 0,
     });
+
   } catch (error) {
+    console.error("Dashboard stats failed:", error);
+
     return NextResponse.json(
-      {
-        fileName: "Slim_Claims_Matching_Reference.xlsx",
-        updatedAt: "-",
-        totalMembers: 33,
-        totalClaims: 123,
-      },
-      { status: 200 }
+      { error: "Unable to load dashboard statistics." },
+      { status: 500 }
     );
   }
 }

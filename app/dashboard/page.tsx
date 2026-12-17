@@ -2,70 +2,42 @@ import Link from 'next/link'
 import { Search, Database, Users, FileText, Clock } from 'lucide-react'
 
 import AppShell from '@/components/AppShell'
-import { createClient } from '@supabase/supabase-js'
+import { getSupabaseServerClient } from '@/lib/supabase-server'
 
 async function getDashboardStats() {
-  try {
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || ''
-    const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-    const supabase = createClient(supabaseUrl, supabaseKey)
+  const supabase = await getSupabaseServerClient()
 
-    // 1. 理赔记录总数
-    const { count: totalClaims } = await supabase
-      .schema('MyanmarClaimSystem')
-      .from('mcs_claims')
-      .select('*', { count: 'exact', head: true })
+  if (!supabase) {
+    throw new Error('Supabase is not configured.')
+  }
 
-    // 2. 去重成员数
-    const { data: memberData } = await supabase
-      .schema('MyanmarClaimSystem')
-      .from('mcs_claims')
-      .select('client_name')
+  // Count real members directly from the member registry.
+  const { count: totalMembers, error: membersError } = await supabase
+    .schema('MyanmarClaimSystem')
+    .from('mcs_members')
+    .select('id', { count: 'exact', head: true })
 
-    const uniqueMembers = new Set(
-      (memberData || []).map((row) => row.client_name).filter(Boolean)
-    ).size
+  if (membersError) {
+    throw new Error(`Members count failed: ${membersError.message}`)
+  }
 
-    // 3. 查询最新的上传同步历史记录
-    const { data: latestSync } = await supabase
-      .schema('MyanmarClaimSystem')
-      .from('mcs_database_sync_history')
-      .select('*')
-      .order('createddatetime', { ascending: false })
-      .limit(1)
-      .maybeSingle()
+  // Count real claims directly.
+  const { count: totalClaims, error: claimsError } = await supabase
+    .schema('MyanmarClaimSystem')
+    .from('mcs_claims')
+    .select('id', { count: 'exact', head: true })
 
-    // 格式化上传时间戳：如果有时区问题或解析为空，获取具体时间
-    let formattedTime = 'Initial Import'
-    
-    if (latestSync?.createddatetime) {
-      const dateObj = new Date(latestSync.createddatetime)
-      if (!isNaN(dateObj.getTime())) {
-        formattedTime = dateObj.toLocaleString('en-GB', {
-          day: '2-digit',
-          month: 'short',
-          year: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: false,
-          timeZone: 'Asia/Singapore'
-        })
-      }
-    }
+  if (claimsError) {
+    throw new Error(`Claims count failed: ${claimsError.message}`)
+  }
 
-    return {
-      fileName: latestSync?.version || 'Slim_Claims_Matching_Reference.xlsx',
-      updatedAt: formattedTime,
-      totalMembers: uniqueMembers > 0 ? uniqueMembers : 33,
-      totalClaims: totalClaims && totalClaims > 0 ? totalClaims : 123,
-    }
-  } catch (error) {
-    return {
-      fileName: 'Slim_Claims_Matching_Reference.xlsx',
-      updatedAt: 'Initial Import',
-      totalMembers: 33,
-      totalClaims: 123,
-    }
+  // Initial real-data import information.
+  // Replace with actual sync history once the new sync process is ready.
+  return {
+    fileName: 'Slim_Claims_Matching_Reference_2022_2026_June.xlsx',
+    updatedAt: 'Initial Import',
+    totalMembers: totalMembers ?? 0,
+    totalClaims: totalClaims ?? 0,
   }
 }
 

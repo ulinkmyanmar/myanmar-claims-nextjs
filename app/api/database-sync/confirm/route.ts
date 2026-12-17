@@ -7,14 +7,24 @@ const recordSchema = z.object({
   claimNo: z.string().trim().min(1),
   groupKey: z.string().trim().min(1),
   clientName: z.string(),
+  historicalMemberId: z.string(),
+  memberNormalizedName: z.string(),
+  memberNameVariations: z.string(),
+  memberHonorificAdjustedName: z.string(),
+  memberNameWithoutSpaces: z.string(),
+  memberTokenSortedName: z.string(),
   dateOfBirth: z.string().nullable(),
   gender: z.string(),
   incidentDate: z.string().nullable(),
+  dischargeDate: z.string().nullable(),
   description: z.string(),
   _status: z.enum(['NEW_RECORD', 'EXISTING_UPDATE', 'UNCHANGED', 'DUPLICATE']),
   _existingValues: z.object({
     client_name: z.unknown(), date_of_birth: z.unknown(), gender: z.unknown(),
-    incident_date: z.unknown(), description: z.unknown(), member_id: z.unknown(),
+    incident_date: z.unknown(),
+    discharge_date: z.unknown(),
+    description: z.unknown(),
+    member_id: z.unknown(),
   }).optional(),
 })
 const resolutionSchema = z.object({
@@ -45,7 +55,7 @@ export async function POST(request: Request) {
   const supabase = await getSupabaseServerClient()
   if (!supabase) return NextResponse.json({ error: 'Supabase is not configured.' }, { status: 500 })
   const { data: assurance, error: assuranceError } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel()
-  if (assuranceError || (assurance?.nextLevel === 'aal2' && assurance.currentLevel !== 'aal2')) {
+  if (assuranceError || assurance?.currentLevel !== 'aal2') {
     return NextResponse.json({ error: 'Complete MFA verification before synchronization.' }, { status: 403 })
   }
 
@@ -53,6 +63,12 @@ export async function POST(request: Request) {
   if (!input.success) return NextResponse.json({ error: 'Invalid synchronization request.' }, { status: 400 })
   if (input.data.records.some((r) => r._status === 'DUPLICATE')) {
     return NextResponse.json({ error: 'Resolve duplicate claims before synchronization.' }, { status: 409 })
+  }
+  if (input.data.records.some((r) => r._status === 'UNCHANGED')) {
+    return NextResponse.json(
+      { error: 'Only new or updated claims should be submitted.' },
+      { status: 400 }
+    )
   }
   if (!input.data.records.some((r) => r._status === 'NEW_RECORD' || r._status === 'EXISTING_UPDATE')) {
     return NextResponse.json({ error: 'No new or changed records to synchronize.' }, { status: 400 })
@@ -66,7 +82,32 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Member resolution is missing or inconsistent.' }, { status: 409 })
   }
 
+  const memberDetails = new Map<string, string>()
+
+  for (const record of input.data.records) {
+    const details = JSON.stringify({
+      clientName: record.clientName.trim().toLowerCase(),
+      dateOfBirth: record.dateOfBirth,
+      gender: record.gender.trim().toLowerCase(),
+      historicalMemberId: record.historicalMemberId.trim(),
+    })
+
+    const previous = memberDetails.get(record.groupKey)
+
+    if (previous !== undefined && previous !== details) {
+      return NextResponse.json(
+        {
+          error: `Conflicting member details in ${record.groupKey}. Please correct the Excel file.`,
+        },
+        { status: 409 }
+      )
+    }
+
+    memberDetails.set(record.groupKey, details)
+  }
+
   // Elevated credentials are only used after session, active-admin and MFA checks.
+
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY
   if (!url || !serviceKey) {
